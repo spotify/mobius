@@ -21,6 +21,9 @@ package com.spotify.mobius.android;
 
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.equalTo;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertTrue;
 
 import androidx.arch.core.executor.testing.InstantTaskExecutorRule;
 import androidx.lifecycle.Lifecycle;
@@ -28,6 +31,7 @@ import com.spotify.mobius.Connectable;
 import com.spotify.mobius.EventSource;
 import com.spotify.mobius.First;
 import com.spotify.mobius.Mobius;
+import com.spotify.mobius.MobiusLoop;
 import com.spotify.mobius.Next;
 import com.spotify.mobius.Update;
 import com.spotify.mobius.android.MobiusLoopViewModelTestUtilClasses.TestEffect;
@@ -43,9 +47,14 @@ import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import org.junit.Before;
 import org.junit.Rule;
 import org.junit.Test;
+import org.mockito.Mockito;
 
 public class MobiusLoopViewModelTest {
 
@@ -174,6 +183,124 @@ public class MobiusLoopViewModelTest {
     fakeLifecycle.handleLifecycleEvent(Lifecycle.Event.ON_RESUME);
     assertThat(recordingForegroundViewEffectObserver.valueCount(), equalTo(0));
     assertThat(recordingBackgroundEffectObserver.valueCount(), equalTo(1));
+  }
+
+  @Test
+  public void testDispatchEventDoesNotRaceWithOnCleared() throws Exception {
+    CountDownLatch dispatchEnteredLatch = new CountDownLatch(1);
+    CountDownLatch dispatchCanProceedLatch = new CountDownLatch(1);
+    CountDownLatch onClearedFinishedLatch = new CountDownLatch(1);
+    AtomicReference<Throwable> dispatchError = new AtomicReference<>();
+
+    underTest =
+        new MobiusLoopViewModel<>(
+            (Consumer<TestViewEffect> consumer, EventSource<Boolean> filter) -> {
+              MobiusLoop.Builder<TestModel, TestEvent, TestEffect> builder =
+                  Mobius.loop(updateFunction, new TestViewEffectHandler<>(consumer))
+                      .eventRunner(ImmediateWorkRunner::new)
+                      .effectRunner(ImmediateWorkRunner::new);
+
+              return new MobiusLoop.Factory<TestModel, TestEvent, TestEffect>() {
+                @Override
+                public MobiusLoop<TestModel, TestEvent, TestEffect> startFrom(
+                    TestModel startModel) {
+                  return wrapLoop(
+                      builder.startFrom(startModel), dispatchEnteredLatch, dispatchCanProceedLatch);
+                }
+
+                @Override
+                public MobiusLoop<TestModel, TestEvent, TestEffect> startFrom(
+                    TestModel startModel, Set<TestEffect> startEffects) {
+                  return wrapLoop(
+                      builder.startFrom(startModel, startEffects),
+                      dispatchEnteredLatch,
+                      dispatchCanProceedLatch);
+                }
+              };
+            },
+            initialModel,
+            First::first,
+            new ImmediateWorkRunner(),
+            100);
+
+    Thread dispatchThread =
+        new Thread(
+            () -> {
+              try {
+                underTest.dispatchEvent(new TestEvent("racing event"));
+              } catch (Throwable t) {
+                dispatchError.set(t);
+              }
+            });
+    dispatchThread.start();
+
+    assertTrue(
+        "Timed out waiting for dispatch to enter", dispatchEnteredLatch.await(5, TimeUnit.SECONDS));
+
+    Thread clearThread =
+        new Thread(
+            () -> {
+              underTest.onCleared();
+              onClearedFinishedLatch.countDown();
+            });
+    clearThread.start();
+
+    // With the race condition present, onCleared() executes without waiting for in-flight dispatch.
+    // When fixed, onCleared() must wait for the dispatch to finish before disposing.
+    assertFalse(
+        "onCleared() should wait for in-flight dispatch to finish",
+        onClearedFinishedLatch.await(100, TimeUnit.MILLISECONDS));
+
+    dispatchCanProceedLatch.countDown();
+    dispatchThread.join(5000);
+    assertTrue(
+        "onCleared() did not finish after dispatch completed",
+        onClearedFinishedLatch.await(5, TimeUnit.SECONDS));
+    clearThread.join(5000);
+
+    assertNull("dispatchEvent failed with exception: " + dispatchError.get(), dispatchError.get());
+  }
+
+  @Test
+  public void testDispatchEventDuringOnClearedInternalDoesNotDeadlock() {
+    AtomicBoolean called = new AtomicBoolean(false);
+    underTest =
+        new MobiusLoopViewModel<TestModel, TestEvent, TestEffect, TestViewEffect>(
+            (Consumer<TestViewEffect> consumer, EventSource<Boolean> filter) ->
+                Mobius.loop(updateFunction, new TestViewEffectHandler<>(consumer))
+                    .eventRunner(ImmediateWorkRunner::new)
+                    .effectRunner(ImmediateWorkRunner::new),
+            initialModel,
+            First::first,
+            new ImmediateWorkRunner(),
+            100) {
+          @Override
+          protected void onClearedInternal() {
+            dispatchEvent(new TestEvent("called during onClearedInternal"));
+            called.set(true);
+          }
+        };
+
+    underTest.onCleared();
+    assertTrue(called.get());
+  }
+
+  private static MobiusLoop<TestModel, TestEvent, TestEffect> wrapLoop(
+      MobiusLoop<TestModel, TestEvent, TestEffect> realLoop,
+      CountDownLatch enteredLatch,
+      CountDownLatch proceedLatch) {
+    MobiusLoop<TestModel, TestEvent, TestEffect> spyLoop = Mockito.spy(realLoop);
+    Mockito.doAnswer(
+            invocation -> {
+              enteredLatch.countDown();
+              assertTrue(
+                  "Timed out waiting for dispatch to proceed",
+                  proceedLatch.await(5, TimeUnit.SECONDS));
+              return invocation.callRealMethod();
+            })
+        .when(spyLoop)
+        .dispatchEvent(Mockito.any());
+    return spyLoop;
   }
 
   private Set<TestEffect> effects(TestEffect... effects) {
