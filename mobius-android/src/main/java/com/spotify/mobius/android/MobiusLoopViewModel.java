@@ -29,7 +29,6 @@ import com.spotify.mobius.android.runners.MainThreadWorkRunner;
 import com.spotify.mobius.functions.Consumer;
 import com.spotify.mobius.functions.Function;
 import com.spotify.mobius.runners.WorkRunner;
-import java.util.concurrent.atomic.AtomicBoolean;
 import javax.annotation.Nonnull;
 
 /**
@@ -67,7 +66,8 @@ public class MobiusLoopViewModel<M, E, F, V> extends ViewModel {
   private final MutableLiveQueue<V> viewEffectQueue;
   private final MobiusLoop<M, E, F> loop;
   private final M startModel;
-  private final AtomicBoolean loopActive = new AtomicBoolean(true);
+  private final Object lock = new Object();
+  private boolean loopActive = true;
 
   protected MobiusLoopViewModel(
       @Nonnull Function<Consumer<V>, MobiusLoop.Factory<M, E, F>> loopFactoryProvider,
@@ -204,8 +204,10 @@ public class MobiusLoopViewModel<M, E, F, V> extends ViewModel {
   }
 
   public final void dispatchEvent(@Nonnull E event) {
-    if (loopActive.get()) {
-      loop.dispatchEvent(event);
+    synchronized (lock) {
+      if (loopActive) {
+        loop.dispatchEvent(event);
+      }
     }
   }
 
@@ -213,7 +215,9 @@ public class MobiusLoopViewModel<M, E, F, V> extends ViewModel {
   protected final void onCleared() {
     super.onCleared();
     onClearedInternal();
-    loopActive.set(false);
+    synchronized (lock) {
+      loopActive = false;
+    }
     loop.dispose();
   }
 
