@@ -186,6 +186,35 @@ public class MutableLiveQueueTest {
   }
 
   @Test
+  public void shouldKeepNewObserverWhenPreviousLifecycleOwnerIsDestroyed() {
+    fakeLifecycleOwner1.handleLifecycleEvent(Lifecycle.Event.ON_RESUME);
+    fakeLifecycleOwner2.handleLifecycleEvent(Lifecycle.Event.ON_RESUME);
+
+    mutableLiveQueue.setObserver(fakeLifecycleOwner1, s -> {}, s -> {});
+    mutableLiveQueue.setObserver(fakeLifecycleOwner2, liveObserver, pausedObserver);
+    fakeLifecycleOwner1.handleLifecycleEvent(Lifecycle.Event.ON_PAUSE);
+    mutableLiveQueue.post("one");
+    fakeLifecycleOwner1.handleLifecycleEvent(Lifecycle.Event.ON_DESTROY);
+    mutableLiveQueue.post("two");
+
+    assertThat(mutableLiveQueue.hasActiveObserver(), equalTo(true));
+    liveObserver.assertValues("one", "two");
+  }
+
+  @Test
+  public void shouldKeepQueueingAfterObserverClearedWhenLifecycleOwnerResumes() {
+    mutableLiveQueue.setObserver(fakeLifecycleOwner1, s -> {}, s -> {});
+    mutableLiveQueue.clearObserver();
+    fakeLifecycleOwner1.handleLifecycleEvent(Lifecycle.Event.ON_RESUME);
+    mutableLiveQueue.post("one");
+    fakeLifecycleOwner2.handleLifecycleEvent(Lifecycle.Event.ON_RESUME);
+    mutableLiveQueue.setObserver(fakeLifecycleOwner2, liveObserver, pausedObserver);
+
+    assertThat(liveObserver.valueCount(), equalTo(0));
+    pausedObserver.assertValues(queueOf("one"));
+  }
+
+  @Test
   public void shouldClearQueueIfObserverCleared() {
     fakeLifecycleOwner1.handleLifecycleEvent(Lifecycle.Event.ON_PAUSE);
 
