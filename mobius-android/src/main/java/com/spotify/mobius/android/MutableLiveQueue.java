@@ -45,7 +45,12 @@ final class MutableLiveQueue<T> implements LiveQueue<T> {
     @SuppressWarnings("unused")
     @OnLifecycleEvent(Lifecycle.Event.ON_ANY)
     void onAny(LifecycleOwner source, Lifecycle.Event event) {
-      onLifecycleChanged(event);
+      synchronized (lock) {
+        // ignore events from lifecycle owners whose observer has been replaced or cleared
+        if (lifecycleObserver == this) {
+          onLifecycleChanged(event);
+        }
+      }
     }
   }
 
@@ -54,6 +59,7 @@ final class MutableLiveQueue<T> implements LiveQueue<T> {
   private final BlockingQueue<T> pausedEffectsQueue;
   @Nullable private Observer<T> liveObserver = null;
   @Nullable private Observer<Iterable<T>> pausedObserver = null;
+  @Nullable private LifecycleObserverHelper lifecycleObserver = null;
   private boolean lifecycleOwnerIsPaused = true;
   private boolean ignoreBackgroundEffects = false;
 
@@ -99,7 +105,8 @@ final class MutableLiveQueue<T> implements LiveQueue<T> {
       this.liveObserver = liveObserver;
       this.pausedObserver = pausedObserver;
       this.lifecycleOwnerIsPaused = true;
-      lifecycleOwner.getLifecycle().addObserver(new LifecycleObserverHelper());
+      lifecycleObserver = new LifecycleObserverHelper();
+      lifecycleOwner.getLifecycle().addObserver(lifecycleObserver);
       ignoreBackgroundEffects = false;
     }
   }
@@ -109,6 +116,7 @@ final class MutableLiveQueue<T> implements LiveQueue<T> {
     synchronized (lock) {
       liveObserver = null;
       pausedObserver = null;
+      lifecycleObserver = null;
       lifecycleOwnerIsPaused = true;
       pausedEffectsQueue.clear();
     }
